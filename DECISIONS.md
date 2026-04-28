@@ -7,16 +7,17 @@ This document summarizes assumptions, design choices, tradeoffs, and what I woul
 ## Assumptions
 
 - There is only **one logical agent** per given `agentId` (no collisions on that identifier).
-- The **`servers` array** lists **individual MCP server entries** declared **inside** the config file at **`path`** (the file is the MCP config; `servers` enumerates what that file references). It is not meant to describe unrelated “content” blobs.
-- **`hash`** is a **fingerprint of that config file’s contents** (as in the prompt); the view stores it as authoritative state for sync.
-- **`configs[].lastSeenAt`** and the view **`updatedAt`** use **server time** (`new Date()`) when a batch materially changes the view, so **`GET /view`** ordering is coherent with HTTP caching even if agents’ clocks drift. Batch **`timestamp`** is still stored on the raw telemetry row as the agent-supplied watermark for audit/debug.
+- The **`servers` array** lists **individual MCP server entries** declared **inside** the config file at **`path`** (the file is the MCP config; `servers` enumerates what that file references). It is not meant to describe unrelated "content" blobs.
+- **`hash`** is a **fingerprint of that config file's contents** (as in the prompt); the view stores it as authoritative state for sync.
+- **`configs[].lastSeenAt`** and the view **`updatedAt`** use **server time** (`new Date()`) when a batch materially changes the view, so **`GET /view`** ordering is coherent with HTTP caching even if agents' clocks drift. Batch **`timestamp`** is still stored on the raw telemetry row as the agent-supplied watermark for audit/debug.
 
 ---
 
 ## Ordering & concurrency
 
-- **Pessimistic row locks + one transaction per processed batch** serialize **writes** per `agentId` so the view never applies two conflicting updates concurrently.
-- **They do _not_ establish FIFO ordering of HTTP requests.** Under concurrent **`POST …/sync`**, **`@nestjs/event-emitter`** can deliver events in arbitrary order relative to ingress time. Locks ensure **consistency**, not temporal ordering among near-simultaneous payloads. Adding a **broker with per-agent partitions**, or attaching a **sequence number / deterministic tie-break** inside the ingest table, would be the production answer if strict ordering mattered.
+- After each **`POST`** saves a telemetry row, **`202`** returns before the view is updated: a **per-`agentId` promise chain** serializes **`handleTelemetryEvent`** FIFO so overlapping handlers never mutate the same mutable view snapshot out of order—even under **`Promise.all` parallel uploads** from one agent (see flow test).
+- **Pessimistic row locks + one transaction per batch** remain the correctness backstop versus the DB; the pipeline is complementary and avoids emulator quirks from overlapping async work.
+- **Cross-instance FIFO** would still require a **partitioned durable queue** (Kafka / RabbitMQ) or an explicit ingest **sequence**.
 
 ---
 
@@ -31,8 +32,7 @@ This document summarizes assumptions, design choices, tradeoffs, and what I woul
 
 | Dependency | Why it is here |
 | ---------- | -------------- |
-| **class-validator** / **class-transformer** | Declarative DTO validation at the HTTP boundary; works with Nest’s **`ValidationPipe`** (`whitelist`, `forbidNonWhitelisted`) so invalid payloads never hit service code. |
-| **@nestjs/event-emitter** | After telemetry is **saved**, triggers view processing **asynchronously** so **`POST …/sync`** returns quickly. |
+| **class-validator** / **class-transformer** | Declarative DTO validation at the HTTP boundary; works with Nest's **`ValidationPipe`** (`whitelist`, `forbidNonWhitelisted`) so invalid payloads never hit service code. |
 | **pg-mem** | When **`DATABASE=inMemory`**, emulates PostgreSQL so JSONB and the same TypeORM code path work **without Docker**. |
 | **TypeORM `synchronize`** | Enabled only when **`NODE_ENV !== 'production'`**. In production you would ship **migrations** and set **`synchronize: false`**. |
 
@@ -40,7 +40,7 @@ This document summarizes assumptions, design choices, tradeoffs, and what I woul
 
 ## Clarifications
 
-- **In-process async vs durable queue:** `@nestjs/event-emitter` is **not** durable. If the process crashes **after** telemetry is inserted but **before** the handler runs, **`OnApplicationBootstrap`** replays any remaining telemetry rows so nothing is left stuck forever in the **`telemetry`** table (best-effort recovery for this take-home).
+- **Crash recovery:** Processing is asynchronous relative to **`202`**; if the process crashes **after** telemetry is inserted but **before** the handler drains the pipeline, **`OnApplicationBootstrap`** replays remaining **`telemetry`** rows (best-effort recovery for this take-home). A durable **outbox / queue** would be the production analogue.
 - **`VIEW_KEEP_HISTORY` semantics:** After publishing a new view snapshot at version **V**, rows for that agent with **`version` strictly less than `V - keepHistory`** are deleted. With default **`keepHistory` of 1**, once **V ≥ 2** you typically retain **two** rows (**V−1** and **V**). Larger values retain more historical snapshots for debugging.
 
 ---
@@ -51,12 +51,6 @@ This document summarizes assumptions, design choices, tradeoffs, and what I woul
 - **TypeORM + PostgreSQL** for persistence.
 
 To avoid overcomplicating setup, there are **no checked-in migration files**; local dev defaults to **`DATABASE=inMemory`**.
-
----
-
-## Commit history
-
-The repository history was rewritten into **incremental commits** spaced over **~3½ hours**, each commit mapping to a cohesive slice of work (bootstrap → data layer → ingestion → async view builder → versioning → read API → startup replay → conditional GET → validation refactor & AutoMapper removal → tests → docs polish).
 
 ---
 
@@ -76,7 +70,7 @@ The configuration **`view.keepHistory`** defaults to **`1`**. Keeping prior vers
 
 ## Conditional GET (`ETag`, `304`)
 
-- Responses include **`ETag: W/"v&lt;version&gt;"`** and **`Last-Modified`** from **`updatedAt`**.
+- Responses include **`ETag`** of the form **`W/"v<version>"`** and **`Last-Modified`** from **`updatedAt`**.
 - If the client sends **`If-None-Match`** matching **`ETag`**, respond **`304`** ( **`If-Modified-Since`** is ignored when **`If-None-Match`** is present, per HTTP semantics).
 - If **`If-None-Match`** is absent, **`If-Modified-Since`** is evaluated with **second-precision** rounding.
 

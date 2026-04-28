@@ -60,7 +60,7 @@ The script walks **create → update → delete** for one agent, proves **isolat
 2. **Process:** An async handler loads that row under a **transaction**, **locks** the latest view row for the agent, applies the batch (discover / update / delete rules in [Telemetry.service.ts](./src/Agents/Services/Telemetry.service.ts)), appends a new view **version** when changed, trims old versions per `VIEW_KEEP_HISTORY`, then **deletes** the telemetry row.
 3. **Read:** `GET /agents/:agentId/view` returns the latest snapshot (or creates an empty **version 0** row) with caching headers.
 
-**Concurrency:** pessimistic locks + transactions serialize **writes** per `agentId`. The `@nestjs/event-emitter` dispatcher does **not** guarantee FIFO ordering of batches under concurrent HTTP; only exclusion is promised (see DECISIONS). Event delivery is **in-process** (not durable across crashes); replay on bootstrap covers orphan rows after crash — see DECISIONS for a production-shaped alternative.
+**Concurrency:** a **per-`agentId` promise chain** runs ingest handlers FIFO after **`202`**, and pessimistic DB locks preserve correctness. Cross-process ordering still needs a partitioned queue — see DECISIONS. Replay on bootstrap covers orphaned telemetry rows after a crash until they are drained.
 
 ## Demonstration (curl, step by step)
 
@@ -150,7 +150,7 @@ After agent B has a stable view, run `curl -v` once and note the **`ETag:`** hea
 curl -sS -o NUL -w "HTTP %{http_code}\n" -H "If-None-Match: W/\"v1\"" "http://localhost:3005/agents/flow-agent-b/view"
 ```
 
-(On Linux/macOS use `-o /dev/null` instead of `-o NUL`.) Substitute **`W/\"v1\"`** for the **`ETag`** you actually received.)
+(On Linux/macOS use `-o /dev/null` instead of `-o NUL`.) Substitute **`W/\"v1\"`** for the **`ETag`** you actually received.
 
 Expect **`HTTP 304`** and an empty response body.
 

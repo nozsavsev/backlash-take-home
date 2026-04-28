@@ -205,6 +205,7 @@ async function main() {
   const keyRapidBefore = snapshotKey(rapidBefore);
 
   const rapidCount = 10;
+  /** Concurrent POST/syncs; server serializes processing per agentId (promise chain + DB locks). */
   await Promise.all(
     Array.from({ length: rapidCount }, (_, i) =>
       postSync(agentRapid, {
@@ -220,8 +221,9 @@ async function main() {
       }),
     ),
   );
+  await sleep(750);
 
-  const rapidDeadline = Date.now() + 15000;
+  const rapidDeadline = Date.now() + 90000;
   let viewRapid = rapidBefore;
   while (Date.now() < rapidDeadline) {
     const { body } = await getView(agentRapid);

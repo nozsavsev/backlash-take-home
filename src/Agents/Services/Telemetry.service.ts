@@ -1,5 +1,4 @@
 import { Injectable, Logger, OnApplicationBootstrap } from '@nestjs/common';
-import { EventEmitter2, OnEvent } from '@nestjs/event-emitter';
 import { DataSource } from 'typeorm';
 import { IngestTelemetryDto } from '../Models/Telemetry/ingest-telemetry.dto';
 import {
@@ -9,8 +8,6 @@ import {
 import { ViewEntity } from '../Models/View/View.entity';
 import { TelemetryRepository } from '../Repositories/Telemetry.repository';
 import { ViewService } from './View.service';
-
-export const TELEMETRY_EVENT = 'telemetry.event';
 
 export type TelemetryEventPayload = { id: number };
 
@@ -101,11 +98,27 @@ export class TelemetryService implements OnApplicationBootstrap {
   constructor(
     private readonly telemetryRepository: TelemetryRepository,
     private readonly viewService: ViewService,
-    private readonly eventEmitter: EventEmitter2,
     private readonly dataSource: DataSource,
   ) {}
 
   private readonly logger = new Logger(TelemetryService.name);
+
+  /** Serializes async processing per agentId (FIFO) so concurrent POST/sync never overlaps handlers. */
+  private readonly pipelineByAgentId = new Map<string, Promise<void>>();
+
+  private enqueueTelemetryProcessing(agentId: string, id: number): void {
+    const prev = this.pipelineByAgentId.get(agentId) ?? Promise.resolve();
+    const next = prev
+      .then(() => this.handleTelemetryEvent({ id }))
+      .catch((err: unknown) => {
+        const message = err instanceof Error ? err.message : String(err);
+        this.logger.error(
+          `Pipeline step failed telemetryId=${id} agentId=${agentId}: ${message}`,
+          err instanceof Error ? err.stack : undefined,
+        );
+      });
+    this.pipelineByAgentId.set(agentId, next);
+  }
 
   async onApplicationBootstrap(): Promise<void> {
     this.logger.verbose('Checking for telemetry rows to replay after startup');
@@ -126,7 +139,6 @@ export class TelemetryService implements OnApplicationBootstrap {
     this.logger.log('Startup telemetry replay finished');
   }
 
-  @OnEvent(TELEMETRY_EVENT, { async: true })
   async handleTelemetryEvent(payload: TelemetryEventPayload): Promise<void> {
     this.logger.verbose(`Begin telemetry handler id=${payload.id}`);
     try {
@@ -199,9 +211,7 @@ export class TelemetryService implements OnApplicationBootstrap {
     this.logger.debug(
       `Saved telemetry row id=${result.id} agentId=${agentId} entries=${telemetryEvent.telemetry.length}`,
     );
-    this.eventEmitter.emit(TELEMETRY_EVENT, {
-      id: result.id,
-    });
-    this.logger.verbose(`Emitted ${TELEMETRY_EVENT} id=${result.id}`);
+    this.enqueueTelemetryProcessing(agentId, result.id);
+    this.logger.verbose(`Queued telemetry processing id=${result.id}`);
   }
 }
